@@ -1097,6 +1097,8 @@ enum SlabGrowthResult {
     CantGrow,
 }
 
+const MAX_ALLOCATIONS_PER_SLAB: u32 = 16 * 1024;
+
 impl<I> GeneralSlab<I>
 where
     I: SlabItem,
@@ -1118,7 +1120,7 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, MAX_ALLOCATIONS_PER_SLAB),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1414,5 +1416,26 @@ mod tests {
             allocator.slabs.get(&slab_id),
             Some(Slab::LargeObject(_))
         ));
+    }
+
+    #[test]
+    fn new_slab_is_created_when_max_allocations_are_reached() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let settings = SlabAllocatorSettings::default();
+        let keys = 0..MAX_ALLOCATIONS_PER_SLAB + 1;
+
+        let mut stage = allocator.stage_allocation();
+        for key in keys.clone() {
+            stage.allocate(&key, 4, TestLayout, &settings);
+        }
+        stage.commit(&device, &queue);
+
+        assert_eq!(allocator.slab_count(), 2);
+        for key in keys {
+            allocator.copy_element_data(&key, 4, |_| {}, &device, &queue);
+            let slab_id = allocator.key_to_slab[&key];
+            assert!(allocator.slab_allocation_slice(&key, slab_id).is_some());
+        }
     }
 }
