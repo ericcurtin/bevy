@@ -248,6 +248,14 @@ impl PipelineCache {
         self.waiting_pipelines.iter().copied()
     }
 
+    pub fn gpu_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.cache.as_deref()
+    }
+
+    pub fn set_gpu_cache(&mut self, cache: wgpu::PipelineCache) {
+        self.cache = Some(WgpuPipelineCache::new(cache));
+    }
+
     /// Create a new pipeline cache associated with the given render device.
     pub fn new(device: RenderDevice, synchronous_pipeline_compilation: bool) -> Self {
         let mut global_shader_defs = Vec::new();
