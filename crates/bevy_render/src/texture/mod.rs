@@ -13,9 +13,11 @@ pub use texture_attachment::*;
 pub use texture_cache::*;
 
 use crate::{
-    extract_resource::ExtractResourcePlugin, init_gpu_resource, render_asset::RenderAssetPlugin,
-    render_resource::DefaultImageSamplerDescriptor, GpuResourceAppExt, Render, RenderApp,
-    RenderStartup, RenderSystems,
+    extract_resource::ExtractResourcePlugin,
+    init_gpu_resource,
+    render_asset::{prepare_assets, RenderAssetPlugin},
+    render_resource::DefaultImageSamplerDescriptor,
+    GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetApp;
@@ -35,11 +37,17 @@ impl Plugin for TexturePlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<ManualTextureViews>()
+                .init_gpu_resource::<PartialImageUploads>()
                 .init_gpu_resource::<TextureCache>()
                 .allow_ambiguous_resource::<TextureCache>()
                 .add_systems(
                     Render,
-                    update_texture_cache_system.in_set(RenderSystems::Cleanup),
+                    (
+                        cancel_stale_image_uploads
+                            .in_set(RenderSystems::PrepareAssets)
+                            .before(prepare_assets::<GpuImage>),
+                        update_texture_cache_system.in_set(RenderSystems::Cleanup),
+                    ),
                 );
         }
     }

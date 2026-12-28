@@ -1,18 +1,156 @@
 use crate::{
-    render_asset::{AssetExtractionError, PrepareAssetError, RenderAsset},
+    render_asset::{
+        AssetExtractionError, ExtractedAssets, PrepareAssetError, RenderAsset,
+        RenderAssetBytesPerFrameLimiter,
+    },
     render_resource::{DefaultImageSampler, Sampler, Texture, TextureView},
     renderer::{RenderDevice, RenderQueue},
 };
 use bevy_asset::{AssetId, RenderAssetUsages};
-use bevy_ecs::system::{lifetimeless::SRes, SystemParamItem};
+use bevy_ecs::{
+    resource::Resource,
+    system::{
+        lifetimeless::{SRes, SResMut},
+        Res, ResMut, SystemParamItem,
+    },
+};
 use bevy_image::{Image, ImageSampler};
 use bevy_log::warn;
 use bevy_math::{AspectRatio, UVec2};
+use bevy_platform::collections::HashMap;
+use core::ops::Range;
 use wgpu::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDimension,
     TextureFormat, TextureUsages, TextureViewDimension,
 };
 use wgpu_types::{TextureDataOrder, TextureDescriptor, TextureViewDescriptor};
+
+const MIN_SLICED_UPLOAD_BYTES: usize = 1024 * 1024;
+const MAX_SLICE_BYTES: u32 = 512 * 1024;
+
+#[derive(Resource, Default)]
+pub struct PartialImageUploads(HashMap<AssetId<Image>, PartialImageUpload>);
+
+struct PartialImageUpload {
+    texture: Texture,
+    slices_written: usize,
+}
+
+pub(super) fn cancel_stale_image_uploads(
+    extracted_images: Res<ExtractedAssets<GpuImage>>,
+    mut uploads: ResMut<PartialImageUploads>,
+) {
+    if uploads.0.is_empty() {
+        return;
+    }
+    for id in extracted_images
+        .added
+        .iter()
+        .chain(&extracted_images.removed)
+    {
+        uploads.0.remove(id);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ImageSlice {
+    mip: u32,
+    origin: Origin3d,
+    size: Extent3d,
+    bytes_per_row: u32,
+    data: Range<usize>,
+}
+
+fn image_slices(image: &Image) -> Option<Vec<ImageSlice>> {
+    let desc = &image.texture_descriptor;
+    let block_bytes = desc.format.block_copy_size(None)?;
+    if desc.dimension != TextureDimension::D2 {
+        return None;
+    }
+    let (block_width, block_height) = desc.format.block_dimensions();
+    let (layer_count, mip_count) = (desc.array_layer_count(), desc.mip_level_count);
+
+    let mut slices = Vec::new();
+    let mut offset = 0;
+    for index in 0..layer_count * mip_count {
+        let (layer, mip) = match image.data_order {
+            TextureDataOrder::LayerMajor => (index / mip_count, index % mip_count),
+            TextureDataOrder::MipMajor => (index % layer_count, index / layer_count),
+        };
+        let physical_size = desc.mip_level_size(mip)?.physical_size(desc.format);
+        let bytes_per_row = physical_size.width / block_width * block_bytes;
+        let rows = physical_size.height / block_height;
+        let rows_per_slice = (MAX_SLICE_BYTES / bytes_per_row).max(1);
+        for row in (0..rows).step_by(rows_per_slice as usize) {
+            let slice_rows = rows_per_slice.min(rows - row);
+            let end = offset + (bytes_per_row * slice_rows) as usize;
+            slices.push(ImageSlice {
+                mip,
+                origin: Origin3d {
+                    x: 0,
+                    y: row * block_height,
+                    z: layer,
+                },
+                size: Extent3d {
+                    width: physical_size.width,
+                    height: slice_rows * block_height,
+                    depth_or_array_layers: 1,
+                },
+                bytes_per_row,
+                data: offset..end,
+            });
+            offset = end;
+        }
+    }
+    (Some(offset) == image.data.as_ref().map(Vec::len)).then_some(slices)
+}
+
+impl PartialImageUploads {
+    fn upload(
+        &mut self,
+        id: AssetId<Image>,
+        image: &Image,
+        data: &[u8],
+        slices: &[ImageSlice],
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+        limiter: &RenderAssetBytesPerFrameLimiter,
+    ) -> Option<Texture> {
+        let upload = self.0.entry(id).or_insert_with(|| {
+            let mut descriptor = image.texture_descriptor.clone();
+            descriptor.usage |= TextureUsages::COPY_DST;
+            PartialImageUpload {
+                texture: render_device.create_texture(&descriptor),
+                slices_written: 0,
+            }
+        });
+        for slice in &slices[upload.slices_written..] {
+            render_queue.write_texture(
+                TexelCopyTextureInfo {
+                    mip_level: slice.mip,
+                    origin: slice.origin,
+                    ..upload.texture.as_image_copy()
+                },
+                &data[slice.data.clone()],
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(slice.bytes_per_row),
+                    rows_per_image: None,
+                },
+                slice.size,
+            );
+            upload.slices_written += 1;
+            limiter.write_bytes(slice.data.len());
+            if limiter.exhausted() {
+                break;
+            }
+        }
+        if upload.slices_written < slices.len() {
+            return None;
+        }
+        self.0.remove(&id).map(|upload| upload.texture)
+    }
+}
 
 /// The GPU-representation of an [`Image`].
 /// Consists of the [`Texture`], its [`TextureView`] and the corresponding [`Sampler`], and the texture's size.
@@ -32,6 +170,8 @@ impl RenderAsset for GpuImage {
         SRes<RenderDevice>,
         SRes<RenderQueue>,
         SRes<DefaultImageSampler>,
+        SResMut<PartialImageUploads>,
+        SRes<RenderAssetBytesPerFrameLimiter>,
     );
 
     #[inline]
@@ -66,7 +206,7 @@ impl RenderAsset for GpuImage {
     fn prepare_asset(
         mut image: Self::SourceAsset,
         id: AssetId<Self::SourceAsset>,
-        (render_device, render_queue, default_sampler): &mut SystemParamItem<Self::Param>,
+        (render_device, render_queue, default_sampler, partial_uploads, limiter): &mut SystemParamItem<Self::Param>,
         previous_asset: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
         let had_data = image.data.is_some();
@@ -109,6 +249,24 @@ impl RenderAsset for GpuImage {
 
             // reuse previous texture
             prev.texture.clone()
+        } else if limiter.max_bytes.is_some()
+            && let Some(ref data) = image.data
+            && data.len() >= MIN_SLICED_UPLOAD_BYTES
+            && let Some(slices) = image_slices(&image)
+        {
+            let uploaded = partial_uploads.upload(
+                id,
+                &image,
+                data,
+                &slices,
+                render_device,
+                render_queue,
+                limiter,
+            );
+            match uploaded {
+                Some(texture) => texture,
+                None => return Err(PrepareAssetError::RetryNextUpdate(image)),
+            }
         } else if let Some(ref data) = image.data {
             render_device.create_texture_with_data(
                 render_queue,
@@ -286,5 +444,91 @@ impl GpuImage {
             .as_ref()
             .and_then(|view_desc| view_desc.format)
             .unwrap_or(self.texture_descriptor.format)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::create_dummy_device;
+
+    fn image(format: TextureFormat, layers: u32, mips: u32) -> Image {
+        let mut image = Image::default();
+        image.texture_descriptor.format = format;
+        image.texture_descriptor.size = Extent3d {
+            width: 1024,
+            height: 1024,
+            depth_or_array_layers: layers,
+        };
+        image.texture_descriptor.mip_level_count = mips;
+        let block_bytes = format.block_copy_size(None).unwrap();
+        let bytes = (0..mips).map(|mip| {
+            let size = image.texture_descriptor.mip_level_size(mip).unwrap();
+            let size = size.physical_size(format);
+            let (width, height) = format.block_dimensions();
+            size.width / width * (size.height / height) * block_bytes
+        });
+        image.data = Some(vec![0; (bytes.sum::<u32>() * layers) as usize]);
+        image
+    }
+
+    #[test]
+    fn slices_cover_all_image_data_once() {
+        for format in [TextureFormat::Rgba8Unorm, TextureFormat::Bc7RgbaUnorm] {
+            for data_order in [TextureDataOrder::LayerMajor, TextureDataOrder::MipMajor] {
+                let mut image = image(format, 3, 11);
+                image.data_order = data_order;
+                let slices = image_slices(&image).unwrap();
+
+                assert_eq!(slices[0].data.start, 0);
+                assert!(slices
+                    .windows(2)
+                    .all(|pair| pair[0].data.end == pair[1].data.start));
+                assert!(slices
+                    .iter()
+                    .all(|slice| slice.data.len() <= MAX_SLICE_BYTES as usize));
+                let height = |mip| -> u32 {
+                    let slices = slices.iter();
+                    slices
+                        .filter(|slice| slice.origin.z == 1 && slice.mip == mip)
+                        .map(|slice| slice.size.height)
+                        .sum()
+                };
+                assert_eq!([height(0), height(1)], [1024, 512]);
+            }
+        }
+    }
+
+    #[test]
+    fn large_image_is_uploaded_over_multiple_frames() {
+        let (device, queue) = create_dummy_device();
+        let image = image(TextureFormat::Rgba8Unorm, 1, 1);
+        let slices = image_slices(&image).unwrap();
+        let data = image.data.as_ref().unwrap();
+        let mut uploads = PartialImageUploads::default();
+        let mut limiter = RenderAssetBytesPerFrameLimiter {
+            max_bytes: Some(1024 * 1024),
+            ..Default::default()
+        };
+
+        let mut frames = 1;
+        while uploads
+            .upload(
+                AssetId::default(),
+                &image,
+                data,
+                &slices,
+                &device,
+                &queue,
+                &limiter,
+            )
+            .is_none()
+        {
+            limiter.reset();
+            frames += 1;
+        }
+
+        assert_eq!(frames, 4);
+        assert!(uploads.0.is_empty());
     }
 }
