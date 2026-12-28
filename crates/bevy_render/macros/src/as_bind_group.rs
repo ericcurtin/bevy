@@ -993,7 +993,8 @@ pub fn derive_as_bind_group(ast: syn::DeriveInput) -> Result<TokenStream> {
                             render_device.features().contains(
                                 #required_features
                             ) &&
-                            render_device.limits().max_storage_buffers_per_shader_stage > 0 &&
+                            render_device.limits().max_storage_buffers_per_shader_stage >=
+                                #render_path::render_resource::MIN_STORAGE_BUFFERS_FOR_BINDLESS &&
                                 render_device.limits().max_binding_array_sampler_elements_per_shader_stage >=
                                     (#sampler_binding_count * #bindless_count_syntax)
                         }

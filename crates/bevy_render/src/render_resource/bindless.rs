@@ -31,6 +31,8 @@ pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 64;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 2048;
 
+pub const MIN_STORAGE_BUFFERS_FOR_BINDLESS: u32 = 11;
+
 /// The binding numbers for the built-in binding arrays of each bindless
 /// resource type.
 ///
