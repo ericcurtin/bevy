@@ -337,6 +337,10 @@ pub struct SurfaceData {
 }
 
 impl SurfaceData {
+    pub fn surface(&self) -> &wgpu::Surface<'static> {
+        &self.surface
+    }
+
     fn apply_negotiated(&mut self, negotiated: NegotiatedSurface) {
         self.configuration.format = negotiated.format;
         self.configuration.color_space = negotiated.color_space;
