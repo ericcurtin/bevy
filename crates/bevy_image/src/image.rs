@@ -1262,7 +1262,13 @@ impl Image {
                 pixel.len() <= byte_len,
                 "Fill data must fit within pixel buffer (expected {byte_len}B).",
             );
-            let data = pixel.iter().copied().cycle().take(byte_len).collect();
+            let data = if pixel.iter().all(|byte| *byte == 0) {
+                vec![0; byte_len]
+            } else {
+                let mut data = pixel.repeat(byte_len.div_ceil(pixel.len()));
+                data.truncate(byte_len);
+                data
+            };
             image.data = Some(data);
         }
         image
@@ -2521,6 +2527,32 @@ pub struct CompressedImageFormatSupport(pub CompressedImageFormats);
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn new_fill_repeats_pixel_data() {
+        let fill = |pixel: &[u8]| {
+            Image::new_fill(
+                Extent3d {
+                    width: 3,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                pixel,
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::MAIN_WORLD,
+            )
+            .data
+            .unwrap()
+        };
+
+        assert_eq!(fill(&[0; 4]), [0; 12]);
+        assert_eq!(fill(&[1, 2, 3, 4]), [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]);
+        assert_eq!(
+            fill(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            [1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4]
+        );
+    }
 
     #[test]
     fn convert_keeps_single_channel() {
